@@ -82,6 +82,8 @@ def apply_biquad(x, coeffs):
 
 def fft_radix2(x):
     n = len(x)
+    if n == 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"FFT length must be a positive power of two, got {n}")
     a = [complex(v) for v in x]
     j = 0
     for i in range(1, n):
@@ -116,19 +118,43 @@ def main():
 
     in_path, out_path = sys.argv[1], sys.argv[2]
 
-    with wave.open(in_path, "rb") as w:
-        sr, nf = w.getframerate(), w.getnframes()
-        raw = w.readframes(nf)
-
-    L, R = [], []
-    for i in range(0, len(raw), 6):
-        bL, bR = raw[i:i + 3], raw[i + 3:i + 6]
-        L.append(int.from_bytes(bL + (b"\xff" if bL[2] & 0x80 else b"\x00"), "little", signed=True) / (1 << 23))
-        R.append(int.from_bytes(bR + (b"\xff" if bR[2] & 0x80 else b"\x00"), "little", signed=True) / (1 << 23))
-
     N = 2048
     FADE = 128
     N_FFT = 65536
+    EXPECTED_SR = 48000
+
+    with wave.open(in_path, "rb") as w:
+        nchannels = w.getnchannels()
+        sampwidth = w.getsampwidth()
+        comptype = w.getcomptype()
+        sr = w.getframerate()
+        nf = w.getnframes()
+        if nchannels != 2:
+            print(f"ERROR: Expected 2 channels (stereo), got {nchannels} in '{in_path}'.", file=sys.stderr)
+            sys.exit(1)
+        if sampwidth != 3:
+            print(f"ERROR: Expected 24-bit PCM (sampwidth=3), got sampwidth={sampwidth} in '{in_path}'.", file=sys.stderr)
+            sys.exit(1)
+        if comptype != "NONE":
+            print(f"ERROR: Expected uncompressed PCM (comptype='NONE'), got '{comptype}' in '{in_path}'.", file=sys.stderr)
+            sys.exit(1)
+        if sr != EXPECTED_SR:
+            print(f"ERROR: Expected {EXPECTED_SR} Hz sample rate, got {sr} Hz in '{in_path}'.", file=sys.stderr)
+            sys.exit(1)
+        if nf <= 0 or nf > N:
+            print(f"ERROR: Expected 1..{N} frames, got {nf} in '{in_path}'.", file=sys.stderr)
+            sys.exit(1)
+        raw = w.readframes(nf)
+
+    if len(raw) != nf * 6:
+        print(f"ERROR: Expected {nf * 6} raw frame bytes, got {len(raw)} in '{in_path}'.", file=sys.stderr)
+        sys.exit(1)
+
+    L, R = [], []
+    for i in range(0, len(raw), 6):
+        L.append(int.from_bytes(raw[i:i + 3], "little", signed=True) / (1 << 23))
+        R.append(int.from_bytes(raw[i + 3:i + 6], "little", signed=True) / (1 << 23))
+
     L += [0.0] * (N - len(L))
     R += [0.0] * (N - len(R))
 
@@ -145,19 +171,38 @@ def main():
     L2 = apply_biquad(L2, biquad_peaking(9190.0, -0.85, 3.2, sr))
 
     for i in range(FADE):
-        w_fade = 0.5 * (1.0 + math.cos(math.pi * i / FADE))
+        w_fade = 0.5 * (1.0 + math.cos(math.pi * i / (FADE - 1)))
         L2[N - FADE + i] *= w_fade
         R2[N - FADE + i] *= w_fade
 
-    FL = fft_radix2(L2 + [0.0] * (N_FFT - N))
-    FR = fft_radix2(R2 + [0.0] * (N_FFT - N))
+    # Pack both real channels into one complex FFT and unpack via conjugate symmetry.
+    Z = fft_radix2([complex(l, r) for l, r in zip(L2, R2)] + [0j] * (N_FFT - N))
     df = sr / N_FFT
     k_min = max(1, int(math.ceil(20.0 / df)))
     k_max = int(math.floor(20000.0 / df))
-    peak_mag = max(max(abs(FL[k]), abs(FR[k])) for k in range(k_min, k_max + 1))
+    peak_mag = 0.0
+    for k in range(k_min, k_max + 1):
+        zk = Z[k]
+        znk_conj = Z[N_FFT - k].conjugate()
+        fl = 0.5 * (zk + znk_conj)
+        fr = -0.5j * (zk - znk_conj)
+        mag = max(abs(fl), abs(fr))
+        if mag > peak_mag:
+            peak_mag = mag
+    if peak_mag <= 0.0:
+        print("ERROR: Filtered IR has zero energy in 20 Hz - 20 kHz band; cannot normalize.", file=sys.stderr)
+        sys.exit(1)
     scale = (10.0 ** (-0.502 / 20.0)) / peak_mag
     L2 = [v * scale for v in L2]
     R2 = [v * scale for v in R2]
+
+    td_peak = max(max(abs(v) for v in L2), max(abs(v) for v in R2))
+    if td_peak > 1.0:
+        td_db = 20.0 * math.log10(td_peak)
+        print(
+            f"WARNING: Post-normalization time-domain peak {td_peak:.6f} (+{td_db:.2f} dBFS) exceeds 0 dBFS; clamping to full scale.",
+            file=sys.stderr,
+        )
 
     out_bytes = bytearray()
     max_int = (1 << 23) - 1
