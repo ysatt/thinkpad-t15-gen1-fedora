@@ -21,8 +21,7 @@ thinkpad-t15-gen1-fedora/
     ├── generate-t15-irs.py                      # Pure Python 3 stdlib DSP script to build DolbyMusicBalanced_T15.irs
     ├── irs/
     │   ├── DolbyMusicBalanced.irs               # Reference Dolby Music Balanced IRS (48 kHz, 24-bit, 112 frames)
-    │   ├── DolbyMusicBalanced_T15.irs           # Final T15-Warm tuned IRS (48 kHz, 24-bit, 2048 frames, <= -0.502 dBFS)
-    │   └── music_detailed.irs                   # Secondary reference IRS
+    │   └── DolbyMusicBalanced_T15.irs           # Final T15-Warm tuned IRS (48 kHz, 24-bit, 2048 frames, <= -0.502 dBFS)
     ├── pipewire/
     │   └── 99-thinkpad-t15-dolby-warmbass.conf  # Native PipeWire module-filter-chain (WirePlumber Smart Filter)
     └── easyeffects/
