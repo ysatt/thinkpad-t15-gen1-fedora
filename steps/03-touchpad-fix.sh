@@ -10,11 +10,11 @@
 #     successful graphical user login (and after suspend/hibernate resume) issues a PS/2
 #     psmouse_reset() and recalibrates the TM3471-020 capacitive baseline once the user's Wayland
 #     session is active and gdm-greeter has exited.
-#   - Before each unbind, thinkpad-touchpad-fix.sh waits until the touchpad is completely untouched
-#     (BTN_TOUCH=0, BTN_LEFT=0, and zero evdev events for 1.5s, up to 12s) so testing the pad right
-#     after login does not contaminate capacitive baseline calibration. On the initial post-boot
-#     transition from rmi4-00, it performs 2 clean reset passes (rmi4-00 -> rmi4-01 -> rmi4-02);
-#     resume and manual restarts perform 1 pass.
+#   - Before each unbind, thinkpad-touchpad-fix.sh settles udev, then waits until the touchpad is
+#     completely untouched (BTN_TOUCH=0, BTN_LEFT=0, and zero evdev events for 1.5s, up to 12s)
+#     so testing the pad right after login does not contaminate capacitive baseline calibration.
+#     On the initial post-boot transition from rmi4-00, it performs 2 clean reset passes
+#     (rmi4-00 -> rmi4-01 -> rmi4-02); resume and manual restarts perform 1 pass.
 #   - If the system is booted in SynPS/2 fallback mode (e.g. psmouse.synaptics_intertouch=0),
 #     upstream 60-evdev.hwdb lacks a ThinkPadT15Gen1 entry (causing fuzz=0 -> 0.25mm hysteresis)
 #     and TM3471-only libinput quirks do not match "SynPS/2 Synaptics TouchPad". Installing the
@@ -28,18 +28,17 @@
 #     both at install time and at runtime.
 #   - CRITICAL KERNEL SAFETY GUARD: thinkpad-touchpad-fix.sh NEVER unbinds serio when
 #     proto == "SynPS/2" (or when any direct PS/2 pass-through child serio exists, or when
-#     psmouse.synaptics_intertouch=0 is set on /proc/cmdline). Unbinding serio1 in SynPS/2 mode
-#     triggers a kernel NULL pointer dereference in ps2_command+0x16/0x70 during pass-through
-#     child teardown.
+#     psmouse synaptics_intertouch is 0). Unbinding serio1 in SynPS/2 mode triggers a kernel
+#     NULL pointer dereference in ps2_command+0x16/0x70 during pass-through child teardown.
 #   - Uses ACTION=="add|bind" in udev so power/control="on" is applied as soon as i801_smbus binds.
 #   - Does NOT run at boot (no multi-user.target/graphical.target boot trigger). Instead, a user
 #     service (thinkpad-touchpad-fix-login.service, gated on ConditionUser=!@system and
 #     ConditionGroup=wheel so gdm-greeter skips it) starts thinkpad-touchpad-fix.service 3s after
 #     graphical-session.target, authorized by a narrowly scoped polkit rule for active local wheel
 #     users (start/restart of thinkpad-touchpad-fix.service only). Also runs on suspend/hibernate resume.
-#   - Uses flock mutual exclusion, a TERM/HUP/INT rebind trap across the unbind -> bind window,
-#     already-bound detection to avoid -EBUSY false failures, and safe recovery binding if a
-#     non-pass-through i8042 AUX port was left unbound.
+#   - Uses flock mutual exclusion (60s timeout), a TERM/HUP/INT rebind trap across the
+#     unbind -> bind window, guarded unbind/bind with post-bind SynSMBus verification, and safe
+#     recovery binding if a non-pass-through i8042 AUX port was left unbound.
 #
 # Files written (when matching hardware is detected):
 #   - /etc/udev/rules.d/99-smbus-pm.rules                   (keep detected i801_smbus device power/control=on)
@@ -148,7 +147,10 @@ EOF
 
 # Prevent concurrent login, resume, and manual runs from racing across unbind/bind
 exec 9>/run/thinkpad-touchpad-fix.lock
-flock -w 30 9 || exit 0
+if ! flock -w 60 9; then
+    echo "WARNING: Timed out waiting 60s for lock; skipping concurrent run." >&2
+    exit 0
+fi
 
 # Keep Intel i801_smbus controllers awake so rmi_smbus does not drop on suspend/resume
 for dev in /sys/bus/pci/drivers/i801_smbus/0000:*; do
@@ -157,8 +159,8 @@ for dev in /sys/bus/pci/drivers/i801_smbus/0000:*; do
     fi
 done
 
-# Respect explicit kernel cmdline override disabling Synaptics InterTouch (SynPS/2 mode)
-if [[ -r /proc/cmdline ]] && grep -qw 'psmouse\.synaptics_intertouch=0' /proc/cmdline; then
+# Respect effective kernel parameter disabling Synaptics InterTouch (SynPS/2 mode)
+if [[ "$(cat /sys/module/psmouse/parameters/synaptics_intertouch 2>/dev/null || true)" == "0" ]]; then
     exit 0
 fi
 
@@ -203,22 +205,40 @@ EVIOCGKEY_96 = 0x80604518
 BTN_LEFT_BYTE, BTN_LEFT_MASK = 34, 1 << 0
 BTN_TOUCH_BYTE, BTN_TOUCH_MASK = 41, 1 << 2
 
-fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+except OSError:
+    raise SystemExit(0)
+
 try:
     deadline = time.monotonic() + 12.0
     idle_since = time.monotonic()
     timed_out = True
     last_pressed = False
+    device_lost = False
     while time.monotonic() < deadline:
         r, _, _ = select.select([fd], [], [], 0.25)
         if r:
             try:
-                while os.read(fd, 4096):
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        device_lost = True
+                        break
                     idle_since = time.monotonic()
             except BlockingIOError:
                 pass
+            except OSError:
+                device_lost = True
+        if device_lost:
+            timed_out = False
+            break
         key_bits = bytearray(96)
-        fcntl.ioctl(fd, EVIOCGKEY_96, key_bits)
+        try:
+            fcntl.ioctl(fd, EVIOCGKEY_96, key_bits)
+        except OSError:
+            timed_out = False
+            break
         last_pressed = bool(
             (key_bits[BTN_TOUCH_BYTE] & BTN_TOUCH_MASK)
             or (key_bits[BTN_LEFT_BYTE] & BTN_LEFT_MASK)
@@ -254,7 +274,7 @@ notify_users() {
         [[ -S "$bus" ]] || continue
         uid="$(basename "$(dirname "$bus")")"
         [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 && "$uid" -lt 60000 ]] || continue
-        user="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)"
+        user="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 | head -n 1 || true)"
         [[ -n "$user" ]] || continue
 
         existing_id="${NOTIFY_IDS[$uid]:-}"
@@ -391,6 +411,8 @@ for serio in /sys/bus/serio/devices/serio*; do
 
         rebound_any=0
         aborted=0
+        degraded=0
+        post_proto=""
 
         for ((pass = 1; pass <= reset_passes; pass++)); do
             if [[ "$reset_passes" -gt 1 ]]; then
@@ -399,62 +421,85 @@ for serio in /sys/bus/serio/devices/serio*; do
                 notify_users "$notify_timeout_ms" "Recalibrating touchpad" "Keep hands off touchpad for a few seconds..."
             fi
 
+            # Settle pending udev/probe activity BEFORE idle wait so eventX exists and unbind runs immediately after idle
+            udevadm settle --timeout=5 2>/dev/null || true
+
             # Wait until no finger or click is active before resetting capacitive baseline
             wait_for_touchpad_idle
-
-            # Allow pending udev coldplug or resume probes (e.g. TrackPoint fn03) to settle first
-            udevadm settle --timeout=5 2>/dev/null || true
 
             # Re-verify protocol and pass-through children right before unbind to prevent TOCTOU races
             proto="$(cat "$serio/protocol" 2>/dev/null || true)"
             if [[ "$proto" == "SynPS/2" || "$proto" != "SynSMBus" ]] || compgen -G "${serio}/serio*" > /dev/null; then
                 echo "Skipping serio rebind for ${serio_name}: state changed before unbind (proto='${proto}')." >&2
                 aborted=1
+                notify_users 4000 "Touchpad recalibration skipped" "Protocol changed to '${proto:-unknown}'."
                 break
             fi
 
-            if [[ -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
-                ACTIVE_SERIO_NAME="$serio_name"
-                trap rebind_on_signal TERM HUP INT
+            if [[ ! -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
+                echo "Skipping serio rebind for ${serio_name}: device was unbound before reset." >&2
+                aborted=1
+                notify_users 4000 "Touchpad recalibration skipped" "${serio_name} was unbound before reset."
+                break
+            fi
 
-                echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/unbind
-                bound=0
-                bind_err=""
-                for attempt in 1 2 3; do
-                    # Allow 2s on initial reset for full TM3471-020 ASIC capacitive baseline calibration
-                    if [[ "$attempt" -eq 1 ]]; then
-                        sleep 2
-                    else
-                        sleep 1
-                    fi
-                    if [[ -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
-                        bound=1
-                        break
-                    fi
-                    if bind_err="$({ echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind; } 2>&1)"; then
-                        bound=1
-                        break
-                    fi
-                done
+            ACTIVE_SERIO_NAME="$serio_name"
+            trap rebind_on_signal TERM HUP INT
 
+            if ! unbind_err="$({ echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/unbind; } 2>&1)"; then
                 ACTIVE_SERIO_NAME=""
                 trap - TERM HUP INT
+                echo "WARNING: Failed to unbind ${serio_name}: ${unbind_err}" >&2
+                notify_users 6000 "Touchpad fix failed" "Failed to unbind ${serio_name}." "critical"
+                exit 1
+            fi
 
-                if [[ "$bound" -ne 1 ]]; then
-                    echo "WARNING: Failed to rebind ${serio_name} to psmouse after 3 attempts: ${bind_err}" >&2
-                    notify_users 6000 "Touchpad fix failed" "Failed to rebind ${serio_name} to psmouse after 3 attempts." "critical"
-                    exit 1
+            bound=0
+            bind_err=""
+            for attempt in 1 2 3; do
+                # Allow 2s on initial reset for full TM3471-020 ASIC capacitive baseline calibration
+                if [[ "$attempt" -eq 1 ]]; then
+                    sleep 2
+                else
+                    sleep 1
                 fi
-                rebound_any=1
+                if [[ -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
+                    bound=1
+                    break
+                fi
+                if bind_err="$({ echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind; } 2>&1)"; then
+                    bound=1
+                    break
+                fi
+            done
+
+            ACTIVE_SERIO_NAME=""
+            trap - TERM HUP INT
+
+            if [[ "$bound" -ne 1 ]]; then
+                echo "WARNING: Failed to rebind ${serio_name} to psmouse after 3 attempts: ${bind_err}" >&2
+                notify_users 6000 "Touchpad fix failed" "Failed to rebind ${serio_name} to psmouse after 3 attempts." "critical"
+                exit 1
+            fi
+            rebound_any=1
+
+            # Verify the rebound device came back in SynSMBus mode (not SynPS/2 fallback)
+            udevadm settle --timeout=5 2>/dev/null || true
+            post_proto="$(cat "$serio/protocol" 2>/dev/null || true)"
+            if [[ "$post_proto" != "SynSMBus" ]]; then
+                echo "WARNING: ${serio_name} rebound as '${post_proto:-unknown}' instead of SynSMBus." >&2
+                degraded=1
+                break
             fi
 
             if [[ "$pass" -lt "$reset_passes" ]]; then
-                udevadm settle --timeout=5 2>/dev/null || true
                 sleep 1
             fi
         done
 
-        if [[ "$rebound_any" -eq 1 && "$aborted" -eq 0 ]]; then
+        if [[ "$degraded" -eq 1 ]]; then
+            notify_users 6000 "Touchpad recalibration degraded" "Rebound as '${post_proto:-unknown}' instead of SynSMBus." "critical"
+        elif [[ "$rebound_any" -eq 1 && "$aborted" -eq 0 ]]; then
             notify_users 2500 "Touchpad ready" "Touchpad calibration complete."
         fi
         break
@@ -659,7 +704,7 @@ EOF
     sudo restorecon -v /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb 2>/dev/null || true
     sudo systemd-hwdb update
     if grep -q 'Name="SynPS/2 Synaptics TouchPad"' /proc/bus/input/devices; then
-        sudo udevadm trigger --subsystem-match=input 2>/dev/null || true
+        sudo udevadm trigger --subsystem-match=input --property-match=ID_INPUT_TOUCHPAD=1 2>/dev/null || true
     fi
 else
     echo "    Skipping Synaptics libinput quirks and evdev hwdb (device not detected in /proc/bus/input/devices)."
@@ -667,8 +712,8 @@ fi
 
 # --- 4. Apply recalibration and reload touchpad device once so libinput picks up quirks immediately ---
 if [[ "$SERVICE_INSTALLED" -eq 1 ]]; then
-    if [[ -r /proc/cmdline ]] && grep -qw 'psmouse\.synaptics_intertouch=0' /proc/cmdline; then
-        echo "    Detected psmouse.synaptics_intertouch=0 on kernel cmdline; skipping SMBus recalibration."
+    if [[ "$(cat /sys/module/psmouse/parameters/synaptics_intertouch 2>/dev/null || true)" == "0" ]]; then
+        echo "    Detected psmouse.synaptics_intertouch=0; skipping SMBus recalibration."
     else
         echo "    Applying touchpad SMBus reset and recalibration (keep hands off touchpad for a few seconds)..."
         sudo systemctl start thinkpad-touchpad-fix.service
