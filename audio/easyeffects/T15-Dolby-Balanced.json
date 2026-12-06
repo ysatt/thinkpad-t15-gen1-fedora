@@ -1,0 +1,36 @@
+{
+    "output": {
+        "blocklist": [],
+        "convolver#0": {
+            "autogain": false,
+            "bypass": false,
+            "dry": -100.0,
+            "input-gain": 0.0,
+            "ir-width": 100,
+            "kernel-name": "DolbyMusicBalanced_T15",
+            "output-gain": 0.0,
+            "sofa": {
+                "azimuth": 0.0,
+                "elevation": 0.0,
+                "radius": 1.0
+            },
+            "wet": 0.0
+        },
+        "plugins_order": [
+            "convolver#0",
+            "stereo_tools#0"
+        ],
+        "stereo_tools#0": {
+            "balance-in": 0.0,
+            "balance-out": 0.0,
+            "bypass": false,
+            "input-gain": 0.0,
+            "middle-level": 0.0,
+            "mode": "LR > LR (Stereo Default)",
+            "output-gain": 0.0,
+            "side-level": 0.0,
+            "stereo-base": 0.15,
+            "stereo-phase": 0.0
+        }
+    }
+}
