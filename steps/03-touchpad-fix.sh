@@ -90,6 +90,11 @@ fi'
 #!/usr/bin/env bash
 set -euo pipefail
 
+FORCE_REBIND=0
+if [[ "\${1:-}" == "--force" || "\${1:-}" == "-f" ]]; then
+    FORCE_REBIND=1
+fi
+
 ${RUNTIME_DMI_GUARD}
 EOF
     sudo tee -a /usr/local/sbin/thinkpad-touchpad-fix.sh > /dev/null <<'EOF'
@@ -114,6 +119,11 @@ for serio in /sys/bus/serio/devices/serio*; do
     proto="$(cat "$serio/protocol" 2>/dev/null || true)"
     [[ "$desc" == *"pass-through"* ]] && continue
     if [[ "$proto" == Syn* ]]; then
+        # Avoid redundant mid-login resets when already on SynSMBus with TM3471 active, unless --force
+        if [[ "$FORCE_REBIND" -ne 1 && "$proto" == "SynSMBus" ]] && \
+           [[ -r /proc/bus/input/devices ]] && grep -q 'Name="Synaptics TM3471-020"' /proc/bus/input/devices; then
+            break
+        fi
         serio_name="$(basename "$serio")"
         if [[ -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
             echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/unbind
@@ -193,7 +203,7 @@ EOF
 
     if [[ "$QUIRKS_WRITTEN" -eq 1 && "$SERVICE_INSTALLED" -eq 1 ]]; then
         echo "    Reloading touchpad device so libinput picks up the new pressure quirks immediately..."
-        sudo systemctl start thinkpad-touchpad-fix.service
+        sudo /usr/local/sbin/thinkpad-touchpad-fix.sh --force
     fi
 else
     echo "    Skipping Synaptics TM3471-020 libinput quirks (device not detected in /proc/bus/input/devices)."
