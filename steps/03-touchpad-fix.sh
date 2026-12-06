@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 03: Fix Synaptics TM3471-020 touchpad pressure, SMBus power management, and boot/resume recovery.
+# Step 03: Fix Synaptics TM3471-020 touchpad pressure, SMBus power management, and login/resume recovery.
 #
 # Why this is needed on Lenovo ThinkPad T15 Gen 1:
 #   - The Synaptics TM3471-020 touchpad uses RMI4 over SMBus (rmi_smbus). Out of the box, its
@@ -11,10 +11,10 @@
 #     psmouse_reset() and recalibrates the TM3471-020 capacitive baseline once the user's Wayland
 #     session is active and gdm-greeter has exited.
 #   - Before each unbind, thinkpad-touchpad-fix.sh waits until the touchpad is completely untouched
-#     (BTN_TOUCH=0 and zero evdev events for 1.5s, up to 12s) so testing the pad right after login
-#     never contaminates capacitive baseline calibration. On the initial post-boot transition from
-#     rmi4-00, it performs 2 clean reset passes (rmi4-00 -> rmi4-01 -> rmi4-02), matching the
-#     empirically reliable post-boot recalibration state; resume and manual restarts perform 1 pass.
+#     (BTN_TOUCH=0, BTN_LEFT=0, and zero evdev events for 1.5s, up to 12s) so testing the pad right
+#     after login does not contaminate capacitive baseline calibration. On the initial post-boot
+#     transition from rmi4-00, it performs 2 clean reset passes (rmi4-00 -> rmi4-01 -> rmi4-02);
+#     resume and manual restarts perform 1 pass.
 #   - If the system is booted in SynPS/2 fallback mode (e.g. psmouse.synaptics_intertouch=0),
 #     upstream 60-evdev.hwdb lacks a ThinkPadT15Gen1 entry (causing fuzz=0 -> 0.25mm hysteresis)
 #     and TM3471-only libinput quirks do not match "SynPS/2 Synaptics TouchPad". Installing the
@@ -22,7 +22,7 @@
 #
 # Safety & dynamic hardware detection:
 #   - Gated on DMI product_version ("ThinkPad T15 Gen 1") unless FORCE_TOUCHPAD_FIX=1 is set,
-#     so non-T15 laptops do not get the SMBus PM override or resume rebind service.
+#     so non-T15 laptops do not get the SMBus PM override or login/resume rebind service.
 #   - Dynamically discovers the Intel i801_smbus PCI address and the primary Synaptics psmouse
 #     serio port (requiring protocol=Syn* and excluding RMI4 PS/2 pass-through TrackPoint devices)
 #     both at install time and at runtime.
@@ -37,29 +37,32 @@
 #     ConditionGroup=wheel so gdm-greeter skips it) starts thinkpad-touchpad-fix.service 3s after
 #     graphical-session.target, authorized by a narrowly scoped polkit rule for active local wheel
 #     users (start/restart of thinkpad-touchpad-fix.service only). Also runs on suspend/hibernate resume.
-#   - Retries serio bind up to 3 times (with a 2s initial recalibration pause) so transient
-#     failures do not leave the touchpad unbound.
+#   - Uses flock mutual exclusion, a TERM/HUP/INT rebind trap across the unbind -> bind window,
+#     already-bound detection to avoid -EBUSY false failures, and safe recovery binding if a
+#     non-pass-through i8042 AUX port was left unbound.
 #
 # Files written (when matching hardware is detected):
-#   - /etc/udev/rules.d/99-smbus-pm.rules                  (keep detected i801_smbus device power/control=on)
-#   - /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb       (SynPS/2 resolution & fuzz for ThinkPad T15 Gen 1)
-#   - /usr/local/sbin/thinkpad-touchpad-fix.sh             (safe SynSMBus-only serio reset & recalibration)
-#   - /etc/systemd/system/thinkpad-touchpad-fix.service    (privileged oneshot triggered on login and resume)
+#   - /etc/udev/rules.d/99-smbus-pm.rules                   (keep detected i801_smbus device power/control=on)
+#   - /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb        (SynPS/2 resolution & fuzz for ThinkPad T15 Gen 1)
+#   - /usr/local/sbin/thinkpad-touchpad-fix.sh              (safe SynSMBus-only serio reset & recalibration)
+#   - /etc/systemd/system/thinkpad-touchpad-fix.service     (privileged oneshot triggered on login and resume)
 #   - /etc/systemd/user/thinkpad-touchpad-fix-login.service (triggers system service on successful user login)
-#   - /etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules (allows active local wheel user to start/restart unit)
-#   - /etc/libinput/local-overrides.quirks                 (pressure, palm, and thumb thresholds for RMI4 & SynPS/2)
+#   - /etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules  (allows active local wheel user to start/restart unit)
+#   - /etc/libinput/local-overrides.quirks                  (pressure, palm, and thumb thresholds for RMI4 & SynPS/2)
 
 set -euo pipefail
 
-echo "==> [3/8] Configuring ThinkPad T15 Gen 1 touchpad (SMBus PM, boot/resume fix, libinput quirks)..."
+echo "==> [3/8] Configuring ThinkPad T15 Gen 1 touchpad (SMBus PM, login/resume fix, libinput quirks)..."
 
-TMP_STAGE_DIR="$(mktemp -d)"
-cleanup_stage_dir() {
-    rm -rf "$TMP_STAGE_DIR"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR:-}"' EXIT
+
+ensure_dir() {
+    local dir="$1"
+    if [[ ! -d "$dir" ]]; then
+        sudo install -d -m 0755 -o root -g root "$dir"
+    fi
 }
-trap cleanup_stage_dir EXIT
-
-INSTALLED_PATHS=()
 
 # --- 1. Gate on ThinkPad T15 Gen 1 DMI (allow explicit opt-in via FORCE_TOUCHPAD_FIX=1) ---
 DMI_VERSION="$(cat /sys/class/dmi/id/product_version 2>/dev/null || echo 'Unknown')"
@@ -81,7 +84,10 @@ done
 SYNAPTICS_SERIO=""
 for serio in /sys/bus/serio/devices/serio*; do
     [[ -d "$serio" ]] || continue
-    drv="$(basename "$(readlink -f "$serio/driver" 2>/dev/null || true)")"
+    drv=""
+    if [[ -L "$serio/driver" ]]; then
+        drv="$(basename "$(readlink -e "$serio/driver" 2>/dev/null || true)")"
+    fi
     [[ "$drv" == "psmouse" ]] || continue
     desc="$(cat "$serio/description" 2>/dev/null || true)"
     proto="$(cat "$serio/protocol" 2>/dev/null || true)"
@@ -97,18 +103,24 @@ SERVICE_INSTALLED=0
 if [[ -n "$SMBUS_PCI" && -n "$SYNAPTICS_SERIO" ]]; then
     echo "    Detected Intel SMBus at PCI ${SMBUS_PCI} and Synaptics touchpad on ${SYNAPTICS_SERIO}."
 
-    sudo install -d -m 0755 -o root -g root /etc/udev/rules.d /usr/local/sbin /etc/systemd/system /etc/systemd/user /etc/polkit-1/rules.d
+    ensure_dir /etc/udev/rules.d
+    ensure_dir /usr/local/sbin
+    ensure_dir /etc/systemd/system
+    ensure_dir /etc/systemd/user
+    # Preserve RPM-owned permissions/group on /etc/polkit-1/rules.d (0750 root:polkitd on Fedora)
+    sudo mkdir -p /etc/polkit-1/rules.d
+
     if [[ "${FORCE_TOUCHPAD_FIX:-0}" == "1" ]]; then
-        cat > "${TMP_STAGE_DIR}/99-smbus-pm.rules" <<EOF
+        cat > "${TMP_DIR}/99-smbus-pm.rules" <<EOF
 ACTION=="add|bind", SUBSYSTEM=="pci", DRIVER=="i801_smbus", KERNEL=="${SMBUS_PCI}", ATTR{power/control}="on"
 EOF
     else
-        cat > "${TMP_STAGE_DIR}/99-smbus-pm.rules" <<EOF
+        cat > "${TMP_DIR}/99-smbus-pm.rules" <<EOF
 ACTION=="add|bind", SUBSYSTEM=="pci", DRIVER=="i801_smbus", KERNEL=="${SMBUS_PCI}", ATTR{[dmi/id]product_version}=="*ThinkPad T15 Gen 1*", ATTR{power/control}="on"
 EOF
     fi
-    sudo install -m 0644 -o root -g root "${TMP_STAGE_DIR}/99-smbus-pm.rules" /etc/udev/rules.d/99-smbus-pm.rules
-    INSTALLED_PATHS+=(/etc/udev/rules.d/99-smbus-pm.rules)
+    sudo install -m 0644 -o root -g root "${TMP_DIR}/99-smbus-pm.rules" /etc/udev/rules.d/99-smbus-pm.rules
+    sudo restorecon -v /etc/udev/rules.d/99-smbus-pm.rules 2>/dev/null || true
     sudo udevadm control --reload-rules
 
     if [[ "${FORCE_TOUCHPAD_FIX:-0}" == "1" ]]; then
@@ -121,13 +133,9 @@ if [[ "$dmi_version" != *"ThinkPad T15 Gen 1"* ]]; then
 fi'
     fi
 
-    cat > "${TMP_STAGE_DIR}/thinkpad-touchpad-fix.sh" <<EOF
+    cat > "${TMP_DIR}/thinkpad-touchpad-fix.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-
-# Serialize concurrent triggers (e.g. login + resume + manual)
-exec 9>/run/thinkpad-touchpad-fix.lock
-flock -w 30 9 || exit 0
 
 FORCE_REBIND=0
 if [[ "\${1:-}" == "--force" || "\${1:-}" == "-f" ]]; then
@@ -136,7 +144,11 @@ fi
 
 ${RUNTIME_DMI_GUARD}
 EOF
-    cat >> "${TMP_STAGE_DIR}/thinkpad-touchpad-fix.sh" <<'EOF'
+    cat >> "${TMP_DIR}/thinkpad-touchpad-fix.sh" <<'EOF'
+
+# Prevent concurrent login, resume, and manual runs from racing across unbind/bind
+exec 9>/run/thinkpad-touchpad-fix.lock
+flock -w 30 9 || exit 0
 
 # Keep Intel i801_smbus controllers awake so rmi_smbus does not drop on suspend/resume
 for dev in /sys/bus/pci/drivers/i801_smbus/0000:*; do
@@ -150,40 +162,43 @@ if [[ -r /proc/cmdline ]] && grep -qw 'psmouse\.synaptics_intertouch=0' /proc/cm
     exit 0
 fi
 
-# Wait until the Synaptics touchpad has BTN_TOUCH=0, BTN_LEFT=0, and zero evdev events for 1.5s
-# (max 12s) so touching/resting on the pad never contaminates capacitive baseline calibration.
-# Note: under FORCE_TOUCHPAD_FIX=1 on non-T15 hardware, prefers TM3471-020 and falls back to
-# any Synaptics touchpad input device (excluding TrackPoint / pass-through).
+# Wait until Synaptics touchpad has BTN_TOUCH=0, BTN_LEFT=0, and zero evdev events for 1.5s
+# (max 12s) so touching/resting on the pad does not contaminate capacitive baseline calibration.
 wait_for_touchpad_idle() {
     [[ -x /usr/bin/python3 ]] || return 0
-    /usr/bin/python3 - <<'PY' || true
+    /usr/bin/python3 - <<'PY' 9>&- || true
 import fcntl, glob, os, select, sys, time
 
 dev_path = None
 fallback_path = None
 for name_file in sorted(glob.glob("/sys/class/input/event*/device/name")):
     try:
-        with open(name_file) as f:
+        with open(name_file, "r", encoding="utf-8", errors="ignore") as f:
             name = f.read().strip()
-        ev = os.path.basename(os.path.dirname(os.path.dirname(name_file)))
-        candidate = f"/dev/input/{ev}"
-        if not os.path.exists(candidate):
-            continue
-        if name == "Synaptics TM3471-020":
-            dev_path = candidate
-            break
-        if fallback_path is None and name.startswith("Synaptics ") and "TrackPoint" not in name and "pass-through" not in name.lower():
-            fallback_path = candidate
     except OSError:
         continue
+    ev = os.path.basename(os.path.dirname(os.path.dirname(name_file)))
+    candidate = f"/dev/input/{ev}"
+    if not os.path.exists(candidate):
+        continue
+    if name == "Synaptics TM3471-020":
+        dev_path = candidate
+        break
+    if (
+        fallback_path is None
+        and name.startswith("Synaptics ")
+        and "TrackPoint" not in name
+        and "pass-through" not in name.lower()
+    ):
+        fallback_path = candidate
 
-if not dev_path:
-    dev_path = fallback_path
+dev_path = dev_path or fallback_path
 if not dev_path:
     raise SystemExit(0)
 
 # EVIOCGKEY(96): _IOR('E', 0x18, 96) = 0x80604518
-# BTN_LEFT = 0x110 (byte 34, bit 0), BTN_TOUCH = 0x14a (byte 41, bit 2)
+# BTN_LEFT  = 0x110 (272): byte 34, bit 0
+# BTN_TOUCH = 0x14a (330): byte 41, bit 2
 EVIOCGKEY_96 = 0x80604518
 BTN_LEFT_BYTE, BTN_LEFT_MASK = 34, 1 << 0
 BTN_TOUCH_BYTE, BTN_TOUCH_MASK = 41, 1 << 2
@@ -213,20 +228,20 @@ try:
         elif time.monotonic() - idle_since >= 1.5:
             timed_out = False
             break
-    if timed_out and last_pressed:
-        print(
-            f"WARNING: wait_for_touchpad_idle() timed out after 12s while BTN_TOUCH/BTN_LEFT still asserted on {dev_path}.",
-            file=sys.stderr,
+    if timed_out:
+        reason = "touch/click still active" if last_pressed else "recent input activity did not settle"
+        sys.stderr.write(
+            f"WARNING: wait_for_touchpad_idle timed out after 12s ({reason}); proceeding with reset.\n"
         )
 finally:
     os.close(fd)
 PY
 }
 
+# Track notification IDs per UID so GNOME Shell replaces banners cleanly via -p / -r
 declare -A NOTIFY_IDS=()
 
 # Send a non-fatal desktop notification to active graphical user sessions (UID 1000..59999)
-# so login, suspend/resume, and manual runs all display calibration status.
 notify_users() {
     local timeout_ms="$1"
     local title="$2"
@@ -234,8 +249,7 @@ notify_users() {
     local urgency="${4:-normal}"
     [[ -x /usr/bin/notify-send && -x /usr/bin/runuser ]] || return 0
 
-    local bus uid user new_id
-    local -a replace_args
+    local bus uid user existing_id new_id
     for bus in /run/user/*/bus; do
         [[ -S "$bus" ]] || continue
         uid="$(basename "$(dirname "$bus")")"
@@ -243,74 +257,94 @@ notify_users() {
         user="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)"
         [[ -n "$user" ]] || continue
 
-        replace_args=()
-        if [[ -n "${NOTIFY_IDS[$uid]:-}" ]]; then
-            replace_args=(-r "${NOTIFY_IDS[$uid]}")
+        existing_id="${NOTIFY_IDS[$uid]:-}"
+        local -a notify_args=(
+            -a "Touchpad Fix"
+            -u "$urgency"
+            -t "$timeout_ms"
+            -p
+            -h boolean:transient:true
+            -h string:x-canonical-private-synchronous:touchpad-fix
+        )
+        if [[ "$existing_id" =~ ^[0-9]+$ && "$existing_id" -gt 0 ]]; then
+            notify_args+=(-r "$existing_id")
         fi
 
         if [[ -x /usr/bin/timeout ]]; then
             new_id="$(/usr/bin/timeout -k 1 2 /usr/bin/runuser -u "$user" -- /usr/bin/env \
                 XDG_RUNTIME_DIR="/run/user/${uid}" \
                 DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
-                /usr/bin/notify-send -p -a "Touchpad Fix" -u "$urgency" -t "$timeout_ms" \
-                -h boolean:transient:true \
-                -h string:x-canonical-private-synchronous:touchpad-fix \
-                "${replace_args[@]}" \
-                -- "$title" "$body" 2>/dev/null || true)"
+                /usr/bin/notify-send "${notify_args[@]}" -- "$title" "$body" 9>&- 2>/dev/null || true)"
         else
             new_id="$(/usr/bin/runuser -u "$user" -- /usr/bin/env \
                 XDG_RUNTIME_DIR="/run/user/${uid}" \
                 DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
-                /usr/bin/notify-send -p -a "Touchpad Fix" -u "$urgency" -t "$timeout_ms" \
-                -h boolean:transient:true \
-                -h string:x-canonical-private-synchronous:touchpad-fix \
-                "${replace_args[@]}" \
-                -- "$title" "$body" 2>/dev/null || true)"
+                /usr/bin/notify-send "${notify_args[@]}" -- "$title" "$body" 9>&- 2>/dev/null || true)"
         fi
         new_id="${new_id//$'\r'/}"
         new_id="${new_id//$'\n'/}"
-        if [[ "$new_id" =~ ^[0-9]+$ ]]; then
-            NOTIFY_IDS["$uid"]="$new_id"
+        if [[ "$new_id" =~ ^[0-9]+$ && "$new_id" -gt 0 ]]; then
+            NOTIFY_IDS[$uid]="$new_id"
         fi
     done
 }
 
-UNBOUND_SERIO=""
+# Finish rebinding if a signal arrives while serio is unbound
+ACTIVE_SERIO_NAME=""
 rebind_on_signal() {
-    trap - TERM HUP INT
-    if [[ -n "${UNBOUND_SERIO:-}" && ! -e "/sys/bus/serio/drivers/psmouse/${UNBOUND_SERIO}" ]]; then
-        echo "Interrupted during reset; rebinding ${UNBOUND_SERIO} to psmouse..." >&2
-        local attempt
-        for attempt in 1 2 3; do
-            [[ -e "/sys/bus/serio/drivers/psmouse/${UNBOUND_SERIO}" ]] && break
-            echo -n "$UNBOUND_SERIO" > /sys/bus/serio/drivers/psmouse/bind 2>/dev/null && break
-            sleep 1
+    trap '' TERM HUP INT
+    if [[ -n "${ACTIVE_SERIO_NAME:-}" && ! -e "/sys/bus/serio/drivers/psmouse/${ACTIVE_SERIO_NAME}" ]]; then
+        local sig_attempt sig_err=""
+        for sig_attempt in 1 2 3; do
+            sleep 1 || true
+            if [[ -e "/sys/bus/serio/drivers/psmouse/${ACTIVE_SERIO_NAME}" ]]; then
+                break
+            fi
+            if sig_err="$({ echo -n "$ACTIVE_SERIO_NAME" > /sys/bus/serio/drivers/psmouse/bind; } 2>&1)"; then
+                break
+            fi
         done
+        if [[ ! -e "/sys/bus/serio/drivers/psmouse/${ACTIVE_SERIO_NAME}" ]]; then
+            echo "WARNING: Interrupted during unbind; failed to rebind ${ACTIVE_SERIO_NAME}: ${sig_err}" >&2
+        fi
     fi
-    exit 1
+    exit 143
 }
+
+# Recovery fallback: if a non-pass-through i8042 AUX port was left unbound by an earlier failed
+# or interrupted run, safely bind it back to psmouse (binding is safe; never unbind unless SynSMBus).
+for serio in /sys/bus/serio/devices/serio*; do
+    [[ -d "$serio" ]] || continue
+    drv=""
+    if [[ -L "$serio/driver" ]]; then
+        drv="$(basename "$(readlink -e "$serio/driver" 2>/dev/null || true)")"
+    fi
+    [[ -z "$drv" ]] || continue
+    desc="$(cat "$serio/description" 2>/dev/null || true)"
+    [[ "$desc" == *"pass-through"* ]] && continue
+    if [[ "$desc" == *"i8042 AUX port"* ]]; then
+        serio_name="$(basename "$serio")"
+        if rec_err="$({ echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind; } 2>&1)"; then
+            echo "Recovered previously unbound ${serio_name} by binding to psmouse." >&2
+            udevadm settle --timeout=5 2>/dev/null || sleep 1
+        elif [[ ! -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
+            echo "WARNING: Failed to recover unbound ${serio_name}: ${rec_err}" >&2
+        fi
+        break
+    fi
+done
 
 # Dynamically locate the primary Synaptics psmouse serio port (exclude TrackPoint pass-through)
 for serio in /sys/bus/serio/devices/serio*; do
     [[ -d "$serio" ]] || continue
-    drv="$(basename "$(readlink -f "$serio/driver" 2>/dev/null || true)")"
-    desc="$(cat "$serio/description" 2>/dev/null || true)"
-    [[ "$desc" == *"pass-through"* ]] && continue
-
-    # Safe recovery fallback: if an i8042 AUX port was left unbound (e.g. interrupted run),
-    # bind it back to psmouse. Binding is safe and never triggers the SynPS/2 unbind crash.
-    if [[ -z "$drv" && "$desc" == *"i8042 AUX port"* ]] && ! compgen -G "${serio}/serio*" > /dev/null; then
-        serio_name="$(basename "$serio")"
-        echo "Recovering unbound ${serio_name} (${desc}) by binding to psmouse..." >&2
-        if [[ ! -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
-            echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind 2>/dev/null || true
-        fi
-        udevadm settle --timeout=5 2>/dev/null || true
-        drv="$(basename "$(readlink -f "$serio/driver" 2>/dev/null || true)")"
+    drv=""
+    if [[ -L "$serio/driver" ]]; then
+        drv="$(basename "$(readlink -e "$serio/driver" 2>/dev/null || true)")"
     fi
-
     [[ "$drv" == "psmouse" ]] || continue
+    desc="$(cat "$serio/description" 2>/dev/null || true)"
     proto="$(cat "$serio/protocol" 2>/dev/null || true)"
+    [[ "$desc" == *"pass-through"* ]] && continue
     if [[ "$proto" == Syn* ]]; then
         serio_name="$(basename "$serio")"
 
@@ -330,6 +364,7 @@ for serio in /sys/bus/serio/devices/serio*; do
             break
         fi
 
+        # Safe to ensure synaptics_intertouch=1 now that SynSMBus is verified
         if [[ -w /sys/module/psmouse/parameters/synaptics_intertouch ]]; then
             echo 1 > /sys/module/psmouse/parameters/synaptics_intertouch || true
         fi
@@ -348,19 +383,23 @@ for serio in /sys/bus/serio/devices/serio*; do
         # because the first post-boot SynSMBus reset leaves TM3471-020 on a high baseline
         # while the second reset reliably calibrates light touches.
         reset_passes=1
-        warn_timeout_ms=15000
+        notify_timeout_ms=15000
         if compgen -G "/sys/bus/i2c/drivers/rmi4_smbus/*/rmi4-00" > /dev/null; then
             reset_passes=2
-            warn_timeout_ms=25000
+            notify_timeout_ms=25000
         fi
 
         rebound_any=0
         aborted=0
 
         for ((pass = 1; pass <= reset_passes; pass++)); do
-            notify_users "$warn_timeout_ms" "Recalibrating touchpad (Pass ${pass}/${reset_passes})" "Keep hands off touchpad for a few seconds..."
+            if [[ "$reset_passes" -gt 1 ]]; then
+                notify_users "$notify_timeout_ms" "Recalibrating touchpad (pass ${pass}/${reset_passes})" "Keep hands off touchpad for a few seconds..."
+            else
+                notify_users "$notify_timeout_ms" "Recalibrating touchpad" "Keep hands off touchpad for a few seconds..."
+            fi
 
-            # Wait until no finger is touching the pad before resetting capacitive baseline
+            # Wait until no finger or click is active before resetting capacitive baseline
             wait_for_touchpad_idle
 
             # Allow pending udev coldplug or resume probes (e.g. TrackPoint fn03) to settle first
@@ -375,8 +414,9 @@ for serio in /sys/bus/serio/devices/serio*; do
             fi
 
             if [[ -e "/sys/bus/serio/drivers/psmouse/${serio_name}" ]]; then
-                UNBOUND_SERIO="$serio_name"
+                ACTIVE_SERIO_NAME="$serio_name"
                 trap rebind_on_signal TERM HUP INT
+
                 echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/unbind
                 bound=0
                 bind_err=""
@@ -391,15 +431,17 @@ for serio in /sys/bus/serio/devices/serio*; do
                         bound=1
                         break
                     fi
-                    if bind_err="$(echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind 2>&1)"; then
+                    if bind_err="$({ echo -n "$serio_name" > /sys/bus/serio/drivers/psmouse/bind; } 2>&1)"; then
                         bound=1
                         break
                     fi
                 done
-                UNBOUND_SERIO=""
+
+                ACTIVE_SERIO_NAME=""
                 trap - TERM HUP INT
+
                 if [[ "$bound" -ne 1 ]]; then
-                    echo "WARNING: Failed to rebind ${serio_name} to psmouse after 3 attempts (${bind_err})." >&2
+                    echo "WARNING: Failed to rebind ${serio_name} to psmouse after 3 attempts: ${bind_err}" >&2
                     notify_users 6000 "Touchpad fix failed" "Failed to rebind ${serio_name} to psmouse after 3 attempts." "critical"
                     exit 1
                 fi
@@ -419,10 +461,10 @@ for serio in /sys/bus/serio/devices/serio*; do
     fi
 done
 EOF
-    sudo install -m 0755 -o root -g root "${TMP_STAGE_DIR}/thinkpad-touchpad-fix.sh" /usr/local/sbin/thinkpad-touchpad-fix.sh
-    INSTALLED_PATHS+=(/usr/local/sbin/thinkpad-touchpad-fix.sh)
+    sudo install -m 0755 -o root -g root "${TMP_DIR}/thinkpad-touchpad-fix.sh" /usr/local/sbin/thinkpad-touchpad-fix.sh
+    sudo restorecon -v /usr/local/sbin/thinkpad-touchpad-fix.sh 2>/dev/null || true
 
-    cat > "${TMP_STAGE_DIR}/thinkpad-touchpad-fix.service" <<'EOF'
+    cat > "${TMP_DIR}/thinkpad-touchpad-fix.service" <<'EOF'
 [Unit]
 Description=Fix ThinkPad T15 Gen 1 Synaptics rmi_smbus touchpad after login and resume
 After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
@@ -434,11 +476,11 @@ ExecStart=/usr/local/sbin/thinkpad-touchpad-fix.sh --force
 [Install]
 WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 EOF
-    sudo install -m 0644 -o root -g root "${TMP_STAGE_DIR}/thinkpad-touchpad-fix.service" /etc/systemd/system/thinkpad-touchpad-fix.service
-    INSTALLED_PATHS+=(/etc/systemd/system/thinkpad-touchpad-fix.service)
+    sudo install -m 0644 -o root -g root "${TMP_DIR}/thinkpad-touchpad-fix.service" /etc/systemd/system/thinkpad-touchpad-fix.service
+    sudo restorecon -v /etc/systemd/system/thinkpad-touchpad-fix.service 2>/dev/null || true
 
     # Trigger recalibration only on successful graphical login (not at boot or gdm-greeter)
-    cat > "${TMP_STAGE_DIR}/thinkpad-touchpad-fix-login.service" <<'EOF'
+    cat > "${TMP_DIR}/thinkpad-touchpad-fix-login.service" <<'EOF'
 [Unit]
 Description=Trigger ThinkPad T15 Gen 1 touchpad recalibration after graphical login
 After=graphical-session.target
@@ -454,11 +496,11 @@ ExecStart=/usr/bin/systemctl --no-ask-password start thinkpad-touchpad-fix.servi
 [Install]
 WantedBy=graphical-session.target
 EOF
-    sudo install -m 0644 -o root -g root "${TMP_STAGE_DIR}/thinkpad-touchpad-fix-login.service" /etc/systemd/user/thinkpad-touchpad-fix-login.service
-    INSTALLED_PATHS+=(/etc/systemd/user/thinkpad-touchpad-fix-login.service)
+    sudo install -m 0644 -o root -g root "${TMP_DIR}/thinkpad-touchpad-fix-login.service" /etc/systemd/user/thinkpad-touchpad-fix-login.service
+    sudo restorecon -v /etc/systemd/user/thinkpad-touchpad-fix-login.service 2>/dev/null || true
 
     # Narrowly scoped polkit rule allowing active local wheel users to start/restart only this unit
-    cat > "${TMP_STAGE_DIR}/90-thinkpad-touchpad-fix.rules" <<'EOF'
+    cat > "${TMP_DIR}/90-thinkpad-touchpad-fix.rules" <<'EOF'
 // Allow active local wheel users to trigger ThinkPad T15 Gen 1 touchpad recalibration on login
 polkit.addRule(function(action, subject) {
     if (action.id === "org.freedesktop.systemd1.manage-units" &&
@@ -471,8 +513,8 @@ polkit.addRule(function(action, subject) {
     }
 });
 EOF
-    sudo install -m 0644 -o root -g root "${TMP_STAGE_DIR}/90-thinkpad-touchpad-fix.rules" /etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules
-    INSTALLED_PATHS+=(/etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules)
+    sudo install -m 0644 -o root -g root "${TMP_DIR}/90-thinkpad-touchpad-fix.rules" /etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules
+    sudo restorecon -v /etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules 2>/dev/null || true
 
     sudo systemctl daemon-reload
     sudo systemctl reenable thinkpad-touchpad-fix.service
@@ -485,112 +527,127 @@ else
     echo "      Synaptics serio port:  ${SYNAPTICS_SERIO:-not found}"
 fi
 
-# --- 3. Install libinput pressure quirks (RMI4 & SynPS/2) and T15 Gen 1 SynPS/2 evdev hwdb ---
+# --- 3. Install or update libinput pressure quirks (RMI4 & SynPS/2) and T15 Gen 1 SynPS/2 evdev hwdb ---
 if [[ -r /proc/bus/input/devices ]] && grep -qE 'Name="(Synaptics TM3471-020|SynPS/2 Synaptics TouchPad)"' /proc/bus/input/devices; then
-    echo "    Detected Synaptics touchpad; installing libinput pressure quirks and T15 Gen 1 evdev hwdb..."
-    sudo install -d -m 0755 -o root -g root /etc/libinput /etc/udev/hwdb.d
+    echo "    Detected Synaptics touchpad; installing/updating libinput pressure quirks and T15 Gen 1 evdev hwdb..."
+    ensure_dir /etc/libinput
+    ensure_dir /etc/udev/hwdb.d
+
     QUIRKS_FILE="/etc/libinput/local-overrides.quirks"
-    QUIRKS_ORIG="${TMP_STAGE_DIR}/local-overrides.quirks.orig"
-    QUIRKS_NEW="${TMP_STAGE_DIR}/local-overrides.quirks"
+    EXISTING_QUIRKS="${TMP_DIR}/local-overrides.quirks.orig"
+    NEW_QUIRKS="${TMP_DIR}/local-overrides.quirks.new"
 
     if sudo test -f "$QUIRKS_FILE"; then
-        sudo cat "$QUIRKS_FILE" > "$QUIRKS_ORIG"
+        sudo cat "$QUIRKS_FILE" > "$EXISTING_QUIRKS"
     else
-        : > "$QUIRKS_ORIG"
+        : > "$EXISTING_QUIRKS"
     fi
 
-    /usr/bin/python3 - "$QUIRKS_ORIG" "$QUIRKS_NEW" <<'PY'
-import re
+    /usr/bin/python3 - "$EXISTING_QUIRKS" "$NEW_QUIRKS" <<'PY'
 import sys
 
-orig_path, new_path = sys.argv[1], sys.argv[2]
-with open(orig_path, "r", encoding="utf-8") as f:
-    orig_text = f.read()
+src_path, dst_path = sys.argv[1], sys.argv[2]
 
-target_sections = {
-    "Synaptics TM3471-020 Pressure Fix": (
-        "[Synaptics TM3471-020 Pressure Fix]\n"
-        "MatchName=Synaptics TM3471-020\n"
-        "MatchUdevType=touchpad\n"
-        "AttrPressureRange=6:4\n"
-        "AttrPalmPressureThreshold=120\n"
-        "AttrThumbPressureThreshold=60"
-    ),
-    "ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix": (
-        "[ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix]\n"
-        "MatchName=SynPS/2 Synaptics TouchPad\n"
-        "MatchUdevType=touchpad\n"
-        "MatchDMIModalias=dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*\n"
-        "AttrPressureRange=6:4\n"
-        "AttrPalmPressureThreshold=120\n"
-        "AttrThumbPressureThreshold=60"
-    ),
+managed_order = [
+    "[Synaptics TM3471-020 Pressure Fix]",
+    "[ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix]",
+]
+managed_blocks = {
+    "[Synaptics TM3471-020 Pressure Fix]": [
+        "[Synaptics TM3471-020 Pressure Fix]",
+        "MatchName=Synaptics TM3471-020",
+        "MatchUdevType=touchpad",
+        "AttrPressureRange=6:4",
+        "AttrPalmPressureThreshold=120",
+        "AttrThumbPressureThreshold=60",
+    ],
+    "[ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix]": [
+        "[ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix]",
+        "MatchName=SynPS/2 Synaptics TouchPad",
+        "MatchUdevType=touchpad",
+        "MatchDMIModalias=dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*",
+        "AttrPressureRange=6:4",
+        "AttrPalmPressureThreshold=120",
+        "AttrThumbPressureThreshold=60",
+    ],
 }
 
-section_re = re.compile(r"^\[([^\]]+)\]\s*$")
-preamble_lines = []
-sections = []  # list of (header_name, lines_including_header)
-current_name = None
+with open(src_path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = [line.rstrip("\r\n") for line in f]
+
+preamble = []
+sections = []
+current_header = None
 current_lines = []
 
-for line in orig_text.splitlines():
-    m = section_re.match(line)
-    if m:
-        if current_name is not None:
-            sections.append((current_name, current_lines))
-        current_name = m.group(1)
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        if current_header is None:
+            preamble = current_lines
+        else:
+            sections.append((current_header, current_lines))
+        current_header = stripped
         current_lines = [line]
     else:
-        if current_name is None:
-            preamble_lines.append(line)
-        else:
-            current_lines.append(line)
+        current_lines.append(line)
 
-if current_name is not None:
-    sections.append((current_name, current_lines))
+if current_header is None:
+    preamble = current_lines
+else:
+    sections.append((current_header, current_lines))
 
-seen = set()
+def trim_blank_edges(block):
+    start = 0
+    end = len(block)
+    while start < end and block[start].strip() == "":
+        start += 1
+    while end > start and block[end - 1].strip() == "":
+        end -= 1
+    return block[start:end]
+
 out_blocks = []
-preamble_text = "\n".join(preamble_lines).strip("\n")
-if preamble_text:
-    out_blocks.append(preamble_text)
+trimmed_preamble = trim_blank_edges(preamble)
+if trimmed_preamble:
+    out_blocks.append(trimmed_preamble)
 
-for name, lines in sections:
-    if name in target_sections:
-        if name not in seen:
-            out_blocks.append(target_sections[name])
-            seen.add(name)
+seen_managed = set()
+for header, block in sections:
+    if header in managed_blocks:
+        if header not in seen_managed:
+            out_blocks.append(managed_blocks[header])
+            seen_managed.add(header)
     else:
-        block_text = "\n".join(lines).strip("\n")
-        if block_text:
-            out_blocks.append(block_text)
+        trimmed = trim_blank_edges(block)
+        if trimmed:
+            out_blocks.append(trimmed)
 
-for name, block in target_sections.items():
-    if name not in seen:
-        out_blocks.append(block)
+for header in managed_order:
+    if header not in seen_managed:
+        out_blocks.append(managed_blocks[header])
 
-result = "\n\n".join(out_blocks)
-if result and not result.endswith("\n"):
-    result += "\n"
-
-with open(new_path, "w", encoding="utf-8") as f:
-    f.write(result)
+rendered = "\n\n".join("\n".join(b) for b in out_blocks) + "\n"
+with open(dst_path, "w", encoding="utf-8") as f:
+    f.write(rendered)
 PY
 
-    if ! sudo test -f "$QUIRKS_FILE" || ! cmp -s "$QUIRKS_ORIG" "$QUIRKS_NEW"; then
+    if ! sudo test -f "$QUIRKS_FILE" || ! sudo cmp -s "$NEW_QUIRKS" "$QUIRKS_FILE"; then
         if sudo test -f "$QUIRKS_FILE"; then
             sudo cp -a "$QUIRKS_FILE" "${QUIRKS_FILE}.bak"
         fi
-        sudo install -m 0644 -o root -g root "$QUIRKS_NEW" "$QUIRKS_FILE"
+        sudo install -m 0644 -o root -g root "$NEW_QUIRKS" "$QUIRKS_FILE"
         echo "    Updated ${QUIRKS_FILE}."
     else
         echo "    ${QUIRKS_FILE} already up to date (unchanged)."
     fi
-    INSTALLED_PATHS+=("$QUIRKS_FILE")
+    # Always enforce 0644 root:root and SELinux label even when content is unchanged
+    sudo chown root:root "$QUIRKS_FILE"
+    sudo chmod 0644 "$QUIRKS_FILE"
+    sudo restorecon -v "$QUIRKS_FILE" 2>/dev/null || true
 
     # Upstream 60-evdev.hwdb lacks ThinkPadT15Gen1 for SynPS/2 fallback; provide exact physical
     # resolution (100x68mm, matching T14 Gen 1) and minimal fuzz to prevent 0.25mm hysteresis.
-    cat > "${TMP_STAGE_DIR}/61-thinkpad-t15-touchpad.hwdb" <<'EOF'
+    cat > "${TMP_DIR}/61-thinkpad-t15-touchpad.hwdb" <<'EOF'
 # Lenovo ThinkPad T15 Gen 1 (Synaptics TM3471-020 in SynPS/2 fallback mode)
 evdev:name:SynPS/2 Synaptics TouchPad:dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*
  EVDEV_ABS_00=::44:1
@@ -598,8 +655,8 @@ evdev:name:SynPS/2 Synaptics TouchPad:dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*
  EVDEV_ABS_35=::44:1
  EVDEV_ABS_36=::52:1
 EOF
-    sudo install -m 0644 -o root -g root "${TMP_STAGE_DIR}/61-thinkpad-t15-touchpad.hwdb" /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb
-    INSTALLED_PATHS+=(/etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb)
+    sudo install -m 0644 -o root -g root "${TMP_DIR}/61-thinkpad-t15-touchpad.hwdb" /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb
+    sudo restorecon -v /etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb 2>/dev/null || true
     sudo systemd-hwdb update
     if grep -q 'Name="SynPS/2 Synaptics TouchPad"' /proc/bus/input/devices; then
         sudo udevadm trigger --subsystem-match=input 2>/dev/null || true
@@ -608,17 +665,13 @@ else
     echo "    Skipping Synaptics libinput quirks and evdev hwdb (device not detected in /proc/bus/input/devices)."
 fi
 
-if [[ "${#INSTALLED_PATHS[@]}" -gt 0 ]] && command -v restorecon >/dev/null 2>&1; then
-    sudo restorecon -v "${INSTALLED_PATHS[@]}"
-fi
-
 # --- 4. Apply recalibration and reload touchpad device once so libinput picks up quirks immediately ---
 if [[ "$SERVICE_INSTALLED" -eq 1 ]]; then
     if [[ -r /proc/cmdline ]] && grep -qw 'psmouse\.synaptics_intertouch=0' /proc/cmdline; then
-        echo "    SynPS/2 fallback mode active (psmouse.synaptics_intertouch=0); skipping SMBus reset."
+        echo "    Detected psmouse.synaptics_intertouch=0 on kernel cmdline; skipping SMBus recalibration."
     else
         echo "    Applying touchpad SMBus reset and recalibration (keep hands off touchpad for a few seconds)..."
+        sudo systemctl start thinkpad-touchpad-fix.service
+        sudo udevadm settle --timeout=5 2>/dev/null || sleep 1
     fi
-    sudo systemctl start thinkpad-touchpad-fix.service
-    sudo udevadm settle --timeout=5 2>/dev/null || sleep 1
 fi
