@@ -10,7 +10,11 @@
 
 set -euo pipefail
 
-echo "==> [6/7] Installing 3-finger swipe down (show desktop) GNOME extension..."
+echo "==> [6/8] Installing 3-finger swipe down (show desktop) GNOME extension..."
+if ! command -v gsettings >/dev/null 2>&1 || ! gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
+    echo "    GNOME Shell schema not detected; skipping GNOME Shell extension."
+    exit 0
+fi
 EXT_DIR="$HOME/.local/share/gnome-shell/extensions/swipe-show-desktop@local"
 mkdir -p "$EXT_DIR"
 

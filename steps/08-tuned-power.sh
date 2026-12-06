@@ -12,6 +12,15 @@ set -euo pipefail
 
 echo "==> [8/8] Migrating power management to TuneD and tuned-ppd..."
 
+# Abort cleanly if conflicting power daemons are installed or active
+for conflict in tlp auto-cpufreq; do
+    if rpm -q "$conflict" >/dev/null 2>&1 || systemctl is-active "${conflict}.service" >/dev/null 2>&1; then
+        echo "ERROR: Conflicting power daemon '${conflict}' is installed or active." >&2
+        echo "       Remove/disable '${conflict}' before migrating to TuneD + tuned-ppd." >&2
+        exit 1
+    fi
+done
+
 if rpm -q power-profiles-daemon >/dev/null 2>&1; then
     echo "    Swapping power-profiles-daemon -> tuned-ppd (and tuned)..."
     sudo systemctl disable --now power-profiles-daemon.service 2>/dev/null || true

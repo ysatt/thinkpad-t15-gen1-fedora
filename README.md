@@ -40,6 +40,8 @@ cd thinkpad-t15-gen1-fedora
 ./install.sh
 ```
 
+> **Hardware safety guards:** `install.sh` verifies Fedora Linux and checks DMI hardware identity, prompting for confirmation if run on a non-ThinkPad T15 Gen 1 machine (pass `--force` to skip the prompt). Hardware-specific steps (`03`, `04`, `05`) dynamically discover the Intel `i801_smbus` PCI address, Synaptics `serio` port, Intel SOF PCI device, and built-in speaker PipeWire sink instead of assuming fixed addresses, and safely skip incompatible hardware.
+
 Or run any individual step standalone (for example, only the touchpad fix or only the PipeWire audio chain):
 
 ```bash
@@ -56,13 +58,13 @@ Installs Intel SOF firmware (`alsa-sof-firmware`, `alsa-ucm`, `alsa-utils`), nat
 Adds the Flathub remote if missing and installs `com.mattjakeman.ExtensionManager`.
 
 ### Step 03: Synaptics Touchpad Fix (`steps/03-touchpad-fix.sh`)
-The ThinkPad T15 Gen 1 uses a **Synaptics TM3471-020** touchpad over `rmi_smbus`. Out of the box on Linux, pressure thresholds can feel stiff and PCI runtime power management on the Intel SMBus controller (`0000:00:1f.4`) can break or degrade the touchpad after boot or suspend/resume. This step configures:
-- `/etc/libinput/local-overrides.quirks`: sets `AttrPressureRange=6:4`, `AttrPalmPressureThreshold=120`, and `AttrThumbPressureThreshold=60`.
-- `/etc/udev/rules.d/99-smbus-pm.rules`: keeps PCI device `0000:00:1f.4` at `power/control=on`.
-- `/usr/local/sbin/thinkpad-touchpad-fix.sh` and `thinkpad-touchpad-fix.service`: enables `synaptics_intertouch=1` and cleanly unbinds/rebinds `serio1` automatically at boot and after suspend/hibernate resume.
+The ThinkPad T15 Gen 1 uses a **Synaptics TM3471-020** touchpad over `rmi_smbus`. Out of the box on Linux, pressure thresholds can feel stiff and PCI runtime power management on the Intel SMBus controller (`i801_smbus`) can break or degrade the touchpad after boot or suspend/resume. This step auto-detects the hardware and configures (skipping safely on non-matching hardware):
+- `/etc/libinput/local-overrides.quirks`: sets `AttrPressureRange=6:4`, `AttrPalmPressureThreshold=120`, and `AttrThumbPressureThreshold=60` (only when `Synaptics TM3471-020` is detected; preserves unrelated existing quirks).
+- `/etc/udev/rules.d/99-smbus-pm.rules`: keeps the dynamically detected `i801_smbus` PCI device at `power/control=on`.
+- `/usr/local/sbin/thinkpad-touchpad-fix.sh` and `thinkpad-touchpad-fix.service`: enables `synaptics_intertouch=1` and dynamically locates and unbinds/rebinds the primary Synaptics `psmouse` `serio` port (excluding TrackPoint pass-through) automatically at boot and after suspend/hibernate resume.
 
 ### Step 04: Intel SOF Audio Rebind (`steps/04-sof-audio-rebind.sh`)
-Unbinds and rebinds the `sof-audio-pci-intel-cnl` driver on PCI `0000:00:1f.3` so newly installed SOF firmware and ALSA UCM2 profiles load immediately without a reboot.
+Dynamically discovers bound Intel SOF audio PCI device(s) under `/sys/bus/pci/drivers/sof-audio-pci-*` (verifying audio PCI class) and unbinds/rebinds them so newly installed SOF firmware and ALSA UCM2 profiles load immediately without a reboot. Safely skips if no Intel SOF audio device is present.
 
 ### Step 05: Native PipeWire Dolby WarmBass Audio (`steps/05-pipewire-dolby-audio.sh`)
 Deploys a 4-stage speaker DSP chain directly inside PipeWire (`libpipewire-module-filter-chain`) with **no EasyEffects background process needed**:
@@ -120,7 +122,13 @@ If you prefer EasyEffects instead of native PipeWire `module-filter-chain` (do n
 
 ## Adapting the PipeWire Config for Other ThinkPads
 
-If you have a ThinkPad T14 Gen 1 or another model whose built-in speaker sink has a different PipeWire `node.name`:
+`steps/05-pipewire-dolby-audio.sh` automatically detects your built-in PCI speaker sink via `pw-dump` (preferring `*.HiFi__Speaker__sink`). If you need to target a specific sink manually, pass `SPEAKER_SINK_NODE`:
+
+```bash
+SPEAKER_SINK_NODE="your_speaker_sink_node_name" ./steps/05-pipewire-dolby-audio.sh
+```
+
+Or find your speaker sink `node.name` manually:
 
 1. Find your speaker sink `node.name`:
    ```bash

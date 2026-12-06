@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-echo "==> [1/7] Installing audio firmware, PipeWire LV2 filter-chain plugins, and GNOME tools via dnf..."
+echo "==> [1/8] Installing audio firmware, PipeWire LV2 filter-chain plugins, and GNOME tools via dnf..."
 sudo dnf install -y \
     alsa-sof-firmware \
     alsa-ucm \

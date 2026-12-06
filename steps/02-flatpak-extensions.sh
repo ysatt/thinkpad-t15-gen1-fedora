@@ -7,6 +7,10 @@
 
 set -euo pipefail
 
-echo "==> [2/7] Installing Extension Manager from Flathub..."
+echo "==> [2/8] Installing Extension Manager from Flathub..."
+if ! command -v flatpak >/dev/null 2>&1; then
+    echo "    flatpak is not installed; skipping Extension Manager."
+    exit 0
+fi
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install -y flathub com.mattjakeman.ExtensionManager
