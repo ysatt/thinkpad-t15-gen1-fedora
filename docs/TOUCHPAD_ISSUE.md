@@ -60,8 +60,8 @@ In default `SynSMBus` (`rmi4_smbus`) mode after a cold boot or reboot:
    - Disassembly of `rmi_f12_attention` and `rmi_2d_sensor_abs_report` in `rmi_core.ko.xz` confirmed there is **zero Z/pressure filtering** in the Linux RMI4 driver.
    - Any object slot where `buf[0] & 0x07 != 0` (i.e. `type != RMI_2D_OBJECT_NONE`) is forwarded unconditionally to the input subsystem. When `libinput measure touchpad-pressure` sees nothing, the touchpad ASIC itself is returning `type == 0` (`RMI_2D_OBJECT_NONE`).
 
-3. **Ruled out `i801_smbus` PCI runtime PM, `TuneD`, and AC vs. battery power**:
-   - `/sys/bus/pci/drivers/i801_smbus/0000:00:1f.4/power/control` remains `on`, `runtime_status=active`, and `runtime_suspended_time=0` across the entire boot (via `/etc/udev/rules.d/99-smbus-pm.rules`).
+3. **Ruled out `i801_smbus` PCI runtime PM (while `99-smbus-pm.rules` is active), `TuneD`, and AC vs. battery power**:
+   - `/sys/bus/pci/drivers/i801_smbus/0000:00:1f.4/power/control` remains `on`, `runtime_status=active`, and `runtime_suspended_time=0` across the entire boot (via `/etc/udev/rules.d/99-smbus-pm.rules`). This proves `i801_smbus` runtime PM is not the cause of the light-touch bug while `99-smbus-pm.rules` is active (it does not prove that removing `99-smbus-pm.rules` would be harmless across suspend/resume).
    - `7-002c/power/runtime_status` and `serio1/power/runtime_status` are both `unsupported`.
    - `TuneD` (`throughput-performance`) does not touch `i801_smbus`, I2C, or `serio` power states, and testing on AC vs. battery power showed no difference.
 
@@ -185,19 +185,19 @@ sudo grubby --update-kernel=ALL --remove-args="psmouse.synaptics_intertouch=0"
 
 ## 6. Current Workaround Architecture (`steps/03-touchpad-fix.sh`)
 
-`steps/03-touchpad-fix.sh` keeps `SynSMBus` (`synaptics_intertouch=1`) as the primary mode for full multitouch, 125+ Hz polling, and 3-finger gestures, while installing the tuned `SynPS/2` fallback config and strict kernel-crash guards.
+`steps/03-touchpad-fix.sh` keeps `SynSMBus` (`synaptics_intertouch=1`) as the primary mode for full multitouch, ~67 Hz polling (14 to 15 ms intervals), and 3-finger gestures, while installing the tuned `SynPS/2` fallback config, atomic `install -m 0644`/`0755` staging + SELinux `restorecon -v`, and strict kernel-crash guards.
 
 ### Installed Files
 
 | File | Purpose |
 | :--- | :--- |
 | `/etc/udev/rules.d/99-smbus-pm.rules` | Keeps dynamically detected Intel `i801_smbus` PCI device (`0000:00:1f.4`) at `ATTR{power/control}="on"` on `ACTION=="add\|bind"`, gated on DMI `*ThinkPad T15 Gen 1*` (unless `FORCE_TOUCHPAD_FIX=1`). |
-| `/usr/local/sbin/thinkpad-touchpad-fix.sh` | Privileged reset & recalibration script with DMI guard, `SynPS/2` crash guards, `wait_for_touchpad_idle()`, cold-boot 2-pass recalibration, and `notify_users()` (sends synchronous transient desktop notifications via `runuser` + `notify-send` across active graphical user buses on login, suspend/resume, and manual runs). |
+| `/usr/local/sbin/thinkpad-touchpad-fix.sh` | Privileged reset & recalibration script (`0755`, SELinux restored) with `/run/thinkpad-touchpad-fix.lock` (`flock -w 30`), `TERM`/`HUP`/`INT` rebind trap, unbound `i8042 AUX port` recovery fallback, `-EBUSY` already-bound check, DMI guard, `SynPS/2` crash guards, `wait_for_touchpad_idle()`, cold-boot 2-pass recalibration, and `notify_users()` (sends and replaces synchronous transient desktop notifications via `runuser` + `notify-send -p` / `-r` across active graphical user buses on login, suspend/resume, and manual runs). |
 | `/etc/systemd/system/thinkpad-touchpad-fix.service` | Privileged `Type=oneshot` service (`ExecStart=/usr/local/sbin/thinkpad-touchpad-fix.sh --force`). **No boot-time `multi-user.target` trigger**; triggered only by the login user unit and on resume (`suspend.target`, `hibernate.target`, `hybrid-sleep.target`, `suspend-then-hibernate.target`). |
 | `/etc/systemd/user/thinkpad-touchpad-fix-login.service` | Global user unit (`WantedBy=graphical-session.target`, `After=graphical-session.target`, `PartOf=graphical-session.target`). Gated on `ConditionUser=!@system` and `ConditionGroup=wheel` so `gdm` and dynamic `gdm-greeter` (uid `60578`) skip it cleanly. Sleeps 3s (so `gdm-greeter` exits and the user's Wayland desktop is active), then invokes `systemctl --no-ask-password start thinkpad-touchpad-fix.service`. |
 | `/etc/polkit-1/rules.d/90-thinkpad-touchpad-fix.rules` | Narrowly scoped polkit rule (`0644`, SELinux restored) allowing `org.freedesktop.systemd1.manage-units` **only** for `unit === "thinkpad-touchpad-fix.service"` and `verb` in `start \| restart` when `subject.local && subject.active && subject.isInGroup("wheel")`. |
-| `/etc/libinput/local-overrides.quirks` | Non-destructively installs `AttrPressureRange=6:4`, `AttrPalmPressureThreshold=120`, and `AttrThumbPressureThreshold=60` for both `Synaptics TM3471-020` (RMI4) and DMI-gated `SynPS/2 Synaptics TouchPad` (`dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*`). |
-| `/etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb` | Supplies the missing upstream `ThinkPadT15Gen1` `SynPS/2` evdev override (`EVDEV_ABS_00/35=::44:1`, `EVDEV_ABS_01/36=::52:1`) and runs `systemd-hwdb update`. |
+| `/etc/libinput/local-overrides.quirks` | Atomically upserts `[Synaptics TM3471-020 Pressure Fix]` and `[ThinkPad T15 Gen 1 SynPS/2 TouchPad Pressure Fix]` (`AttrPressureRange=6:4`, `AttrPalmPressureThreshold=120`, `AttrThumbPressureThreshold=60`) in place, preserving all unrelated user sections and creating a `.bak` backup only when content changes (`0644`, SELinux restored). |
+| `/etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb` | Supplies the missing upstream `ThinkPadT15Gen1` `SynPS/2` evdev override (`EVDEV_ABS_00/35=::44:1`, `EVDEV_ABS_01/36=::52:1`) and runs `systemd-hwdb update` (`0644`, SELinux restored). |
 
 ### Multi-Layer `SynPS/2` Crash Guards in `thinkpad-touchpad-fix.sh`
 Before any write to `/sys/bus/serio/drivers/psmouse/unbind`, the script enforces five independent guards:
@@ -205,11 +205,11 @@ Before any write to `/sys/bus/serio/drivers/psmouse/unbind`, the script enforces
 2. **Explicit `SynPS/2` refusal**: Logs and breaks if `proto == "SynPS/2"`.
 3. **Strict allowlist**: Refuses any protocol other than `proto == "SynSMBus"`.
 4. **Pass-through child check**: Refuses unbind if any direct child `${serio}/serio*` directory exists (which is present in `SynPS/2` mode as `serio1/serio2`, absent in `SynSMBus`).
-5. **TOCTOU re-check**: After `wait_for_touchpad_idle()` and `udevadm settle --timeout=5`, re-reads `$serio/protocol` and re-checks `${serio}/serio*` immediately before every `unbind` pass.
+5. **TOCTOU re-check**: After `wait_for_touchpad_idle()` and `udevadm settle --timeout=5`, re-reads `$serio/protocol` and re-checks `${serio}/serio*` immediately before every `unbind` pass (setting `aborted=1` if triggered so `"Touchpad ready"` is suppressed).
 
 ### `wait_for_touchpad_idle()` and Cold-Boot 2-Pass Recalibration
-- **`wait_for_touchpad_idle()`**: Uses `/usr/bin/python3` to locate `Synaptics TM3471-020`'s `/dev/input/event*` node, queries `EVIOCGKEY(96)` (`_IOR('E', 0x18, 96) = 0x80604518`) for `BTN_TOUCH` (`0x14a`, byte 41, bit 2), and uses `select()` non-blocking reads to wait until `BTN_TOUCH == 0` **and** zero evdev events have arrived for `1.5` continuous seconds (capped at `12` seconds; safe no-op fallback if Python or the node is absent).
-- **2-pass cold-boot recalibration**: Checks `/sys/bus/i2c/drivers/rmi4_smbus/*/rmi4-00`. If `rmi4-00` is present (first post-boot run), sets `reset_passes=2` (`rmi4-00 -> rmi4-01 -> rmi4-02`), running `wait_for_touchpad_idle()`, `udevadm settle`, all TOCTOU guards, `unbind`, `sleep 2` (or `sleep 1` on retry attempts 2-3), and `bind` on each pass, separated by `udevadm settle` + `sleep 1`. On resume or manual restarts (`rmi4-01`/`rmi4-02`+), `reset_passes=1`.
+- **`wait_for_touchpad_idle()`**: Uses `/usr/bin/python3` to locate `Synaptics TM3471-020`'s `/dev/input/event*` node (or any `Synaptics ` touchpad excluding `TrackPoint`/`pass-through`), queries `EVIOCGKEY(96)` (`_IOR('E', 0x18, 96) = 0x80604518`) for both `BTN_LEFT` (`0x110`, byte 34, bit 0) and `BTN_TOUCH` (`0x14a`, byte 41, bit 2), and uses `select()` non-blocking reads to wait until both are `0` **and** zero evdev events have arrived for `1.5` continuous seconds (capped at `12` seconds; logs a concise `stderr` warning if the deadline expires while `BTN_TOUCH` or `BTN_LEFT` is still asserted, with safe no-op fallback if Python or the node is absent).
+- **2-pass cold-boot recalibration**: Checks `/sys/bus/i2c/drivers/rmi4_smbus/*/rmi4-00`. If `rmi4-00` is present (first post-boot run), sets `reset_passes=2` (`rmi4-00 -> rmi4-01 -> rmi4-02`), running `notify_users()` per pass (`15000` ms for 1 pass, `25000` ms for 2 passes, replacing the banner via `-p`/`-r`), `wait_for_touchpad_idle()`, `udevadm settle`, all TOCTOU guards, `TERM`/`HUP`/`INT` rebind trap + `unbind`, `sleep 2` (or `sleep 1` on retry attempts 2-3, treating an already-bound symlink as success and logging `bind` stderr on failure), and `bind` on each pass, separated by `udevadm settle` + `sleep 1`. On resume or manual restarts (`rmi4-01`/`rmi4-02`+), `reset_passes=1`.
 
 ---
 
