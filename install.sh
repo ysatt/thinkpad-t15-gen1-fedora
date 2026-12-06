@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Master post-install runner for Lenovo ThinkPad T15 Gen 1 (Fedora GNOME).
-# Runs steps/01 through steps/07 in order. Each step script can also be executed standalone.
+# Runs steps/01 through steps/08 in order. Each step script can also be executed standalone.
 
 set -euo pipefail
 
@@ -21,7 +21,8 @@ for step in \
     "04-sof-audio-rebind.sh" \
     "05-pipewire-dolby-audio.sh" \
     "06-gnome-swipe-extension.sh" \
-    "07-fonts-desktop-scroll.sh"
+    "07-fonts-desktop-scroll.sh" \
+    "08-tuned-power.sh"
 do
     echo ""
     bash "$REPO_DIR/steps/$step"

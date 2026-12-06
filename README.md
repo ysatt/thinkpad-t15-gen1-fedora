@@ -8,7 +8,7 @@ Most of the audio assets (both the native PipeWire filter-chain and EasyEffects 
 
 ```text
 thinkpad-t15-gen1-fedora/
-├── install.sh                                   # Runs steps/01 through steps/07 in order
+├── install.sh                                   # Runs steps/01 through steps/08 in order
 ├── steps/
 │   ├── 01-packages.sh                           # Fedora audio, PipeWire LV2, GNOME, and build packages
 │   ├── 02-flatpak-extensions.sh                 # Flathub remote and GNOME Extension Manager
@@ -16,7 +16,8 @@ thinkpad-t15-gen1-fedora/
 │   ├── 04-sof-audio-rebind.sh                   # Intel SOF HDA DSP PCI driver rebind
 │   ├── 05-pipewire-dolby-audio.sh               # Pure-Python Warm IRS generator + native PipeWire Smart Filter
 │   ├── 06-gnome-swipe-extension.sh              # 3-finger swipe down to show desktop GNOME extension
-│   └── 07-fonts-desktop-scroll.sh               # Inter font + subpixel rendering, GNOME tweaks, libinput-config
+│   ├── 07-fonts-desktop-scroll.sh               # Inter font + subpixel rendering, GNOME tweaks, libinput-config
+│   └── 08-tuned-power.sh                        # TuneD + tuned-ppd power management (GNOME Quick Settings + ACPI)
 └── audio/
     ├── generate-t15-irs.py                      # Pure Python 3 stdlib DSP script to build DolbyMusicBalanced_T15.irs
     ├── irs/
@@ -99,6 +100,12 @@ Installs a local GNOME Shell extension (`swipe-show-desktop@local`, GNOME 45 to 
 - Sets GNOME interface/document fonts to `Inter 11`, touchpad speed to `0.0`, and enables sound over-amplification.
 - Builds and installs `libinput-config` with `scroll-factor=0.4` in `/etc/libinput.conf` for comfortable 2-finger scrolling without altering touchpad geometry.
 
+### Step 08: TuneD + `tuned-ppd` Power Management (`steps/08-tuned-power.sh`)
+Replaces `power-profiles-daemon` with `tuned` and `tuned-ppd` (idempotent on re-runs) and enables `tuned.service` + `tuned-ppd.service`:
+- Preserves GNOME Quick Settings and the `PowerProfiles` D-Bus API (`power-saver` -> `powersave`, `balanced` -> `balanced` / `balanced-battery` on battery, `performance` -> `throughput-performance`).
+- Drives ThinkPad ACPI platform profiles (`low-power` / `balanced` / `performance`) and Intel P-State EPP (`power` / `balance_performance` / `performance`) cleanly.
+- Verified with zero regression on Step 03 SMBus runtime PM (`0000:00:1f.4` remains `power/control=on` across all profiles) and Step 04/05 Intel SOF audio (`0000:00:1f.3` is unaffected by TuneD's legacy HDA `[audio]` plugin; PipeWire `pw-top` stays at `ERR=0`).
+
 ---
 
 ## Using the Audio Files in EasyEffects (Optional)
@@ -145,6 +152,20 @@ Re-enable it:
 
 ```bash
 mv ~/.config/pipewire/pipewire.conf.d/99-thinkpad-t15-dolby-warmbass.conf{.disabled,} && systemctl --user restart pipewire wireplumber
+```
+
+Check active TuneD and PPD power profile state:
+
+```bash
+tuned-adm active
+busctl get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile
+cat /sys/firmware/acpi/platform_profile /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference
+```
+
+Rollback from `tuned-ppd` back to `power-profiles-daemon`:
+
+```bash
+pkexec sh -c 'dnf swap -y tuned-ppd power-profiles-daemon && systemctl enable --now power-profiles-daemon'
 ```
 
 ## License
