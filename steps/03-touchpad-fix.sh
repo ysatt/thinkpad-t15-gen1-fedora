@@ -60,6 +60,7 @@ for serio in /sys/bus/serio/devices/serio*; do
     fi
 done
 
+SERVICE_INSTALLED=0
 if [[ -n "$SMBUS_PCI" && -n "$SYNAPTICS_SERIO" ]]; then
     echo "    Detected Intel SMBus at PCI ${SMBUS_PCI} and Synaptics touchpad on ${SYNAPTICS_SERIO}."
 
@@ -70,7 +71,7 @@ ACTION=="add|bind", SUBSYSTEM=="pci", DRIVER=="i801_smbus", KERNEL=="${SMBUS_PCI
 EOF
     else
         sudo tee /etc/udev/rules.d/99-smbus-pm.rules > /dev/null <<EOF
-ACTION=="add|bind", SUBSYSTEM=="pci", DRIVER=="i801_smbus", KERNEL=="${SMBUS_PCI}", ATTR{[dmi/id]product_version}=="ThinkPad T15 Gen 1", ATTR{power/control}="on"
+ACTION=="add|bind", SUBSYSTEM=="pci", DRIVER=="i801_smbus", KERNEL=="${SMBUS_PCI}", ATTR{[dmi/id]product_version}=="*ThinkPad T15 Gen 1*", ATTR{power/control}="on"
 EOF
     fi
     sudo udevadm control --reload-rules
@@ -151,6 +152,7 @@ EOF
     sudo systemctl daemon-reload
     sudo systemctl enable --now thinkpad-touchpad-fix.service
     sudo udevadm settle --timeout=5 2>/dev/null || sleep 1
+    SERVICE_INSTALLED=1
 else
     echo "    Skipping SMBus PM and serio recovery service:"
     echo "      i801_smbus PCI device: ${SMBUS_PCI:-not found}"
@@ -158,6 +160,7 @@ else
 fi
 
 # --- 3. Install Synaptics TM3471-020 libinput pressure quirks (after recovery so PS/2 fallback is resolved) ---
+QUIRKS_WRITTEN=0
 if [[ -r /proc/bus/input/devices ]] && grep -q 'Name="Synaptics TM3471-020"' /proc/bus/input/devices; then
     echo "    Detected Synaptics TM3471-020 touchpad; installing libinput pressure quirks..."
     sudo mkdir -p /etc/libinput
@@ -173,6 +176,7 @@ AttrPressureRange=6:4
 AttrPalmPressureThreshold=120
 AttrThumbPressureThreshold=60
 EOF
+        QUIRKS_WRITTEN=1
     elif [[ ! -f "$QUIRKS_FILE" ]]; then
         sudo tee "$QUIRKS_FILE" > /dev/null <<'EOF'
 [Synaptics TM3471-020 Pressure Fix]
@@ -182,8 +186,14 @@ AttrPressureRange=6:4
 AttrPalmPressureThreshold=120
 AttrThumbPressureThreshold=60
 EOF
+        QUIRKS_WRITTEN=1
     else
         echo "    Synaptics TM3471-020 quirks already present in $QUIRKS_FILE."
+    fi
+
+    if [[ "$QUIRKS_WRITTEN" -eq 1 && "$SERVICE_INSTALLED" -eq 1 ]]; then
+        echo "    Reloading touchpad device so libinput picks up the new pressure quirks immediately..."
+        sudo systemctl start thinkpad-touchpad-fix.service
     fi
 else
     echo "    Skipping Synaptics TM3471-020 libinput quirks (device not detected in /proc/bus/input/devices)."
