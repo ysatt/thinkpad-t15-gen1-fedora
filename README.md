@@ -18,6 +18,13 @@ thinkpad-t15-gen1-fedora/
 │   ├── 06-gnome-swipe-extension.sh              # 3-finger swipe down to show desktop GNOME extension
 │   ├── 07-fonts-desktop-scroll.sh               # Inter font + subpixel rendering, GNOME tweaks, libinput-config
 │   └── 08-tuned-power.sh                        # TuneD + tuned-ppd power management (GNOME Quick Settings + ACPI)
+├── touchpad/                                    # Source files installed by steps/03-touchpad-fix.sh
+│   ├── thinkpad-touchpad-fix.sh                 # Runtime SynSMBus-only serio reset & recalibration (-> /usr/local/sbin)
+│   ├── thinkpad-touchpad-fix.service            # Privileged oneshot run on login and resume
+│   ├── thinkpad-touchpad-fix-login.service      # User unit that triggers the system service after graphical login
+│   ├── 90-thinkpad-touchpad-fix.rules           # Narrow polkit rule (wheel users may start/restart that unit only)
+│   ├── 61-thinkpad-t15-touchpad.hwdb            # SynPS/2 fallback resolution & fuzz override
+│   └── merge-libinput-quirks.py                 # Upserts/removes the managed sections in local-overrides.quirks
 └── audio/
     ├── generate-t15-irs.py                      # Pure Python 3 stdlib DSP script to build DolbyMusicBalanced_T15.irs
     ├── irs/
@@ -61,7 +68,13 @@ Adds the Flathub remote if missing and installs `com.mattjakeman.ExtensionManage
 The ThinkPad T15 Gen 1 uses a **Synaptics TM3471-020** touchpad over `rmi_smbus`. Out of the box on Linux, pressure thresholds can feel stiff and PCI runtime power management on the Intel SMBus controller (`i801_smbus`) can break or degrade the touchpad after boot or suspend/resume. This step auto-detects the hardware and configures (skipping safely on non-matching hardware):
 - `/etc/libinput/local-overrides.quirks` and `/etc/udev/hwdb.d/61-thinkpad-t15-touchpad.hwdb`: sets `AttrPressureRange=6:4`, `AttrPalmPressureThreshold=120`, and `AttrThumbPressureThreshold=60` for both `Synaptics TM3471-020` (`SynSMBus`) and DMI-gated `SynPS/2 Synaptics TouchPad` fallback (plus `44 x 52` units/mm resolution and `fuzz=1` hwdb overrides for `SynPS/2` fallback), upserting in place while preserving unrelated existing quirks.
 - `/etc/udev/rules.d/99-smbus-pm.rules`: keeps the dynamically detected `i801_smbus` PCI device at `power/control=on`.
-- `/usr/local/sbin/thinkpad-touchpad-fix.sh`, `thinkpad-touchpad-fix.service`, `thinkpad-touchpad-fix-login.service`, and `90-thinkpad-touchpad-fix.rules`: enables `synaptics_intertouch=1` in verified `SynSMBus` mode and dynamically locates and unbinds/rebinds the primary Synaptics `psmouse` `serio` port (excluding TrackPoint pass-through, and never unbinding in `SynPS/2` mode) on graphical user login and after suspend/hibernate resume (not at boot).
+- `/usr/local/sbin/thinkpad-touchpad-fix.sh`, `thinkpad-touchpad-fix.service`, `thinkpad-touchpad-fix-login.service`, and `90-thinkpad-touchpad-fix.rules` (sources in [`touchpad/`](touchpad/)): in verified `SynSMBus` mode, dynamically locates and unbinds/rebinds the primary Synaptics `psmouse` `serio` port (excluding TrackPoint pass-through, and never unbinding in `SynPS/2` mode) on graphical user login and after suspend/hibernate resume (not at boot).
+
+To remove everything this step installed (the first original quirks file is kept as `local-overrides.quirks.bak`):
+
+```bash
+./steps/03-touchpad-fix.sh --uninstall
+```
 
 ### Step 04: Intel SOF Audio Rebind (`steps/04-sof-audio-rebind.sh`)
 Dynamically discovers bound Intel SOF audio PCI device(s) under `/sys/bus/pci/drivers/sof-audio-pci-*` (verifying audio PCI class) and unbinds/rebinds them so newly installed SOF firmware and ALSA UCM2 profiles load immediately without a reboot. Safely skips if no Intel SOF audio device is present.

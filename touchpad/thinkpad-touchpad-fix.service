@@ -1,0 +1,13 @@
+[Unit]
+Description=Fix ThinkPad T15 Gen 1 Synaptics rmi_smbus touchpad after login and resume
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/thinkpad-touchpad-fix.sh --force
+# Oneshot units have no start timeout by default. Worst case: 60s lock wait + 2 passes x
+# (5s settle + 12s idle wait + 4s rebind + 5s settle) ~= 115s.
+TimeoutStartSec=150
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

@@ -1,0 +1,8 @@
+# Lenovo ThinkPad T15 Gen 1 (Synaptics TM3471-020 in SynPS/2 fallback mode)
+# Upstream 60-evdev.hwdb lacks ThinkPadT15Gen1; provide exact physical resolution
+# (100x68mm, matching T14 Gen 1) and minimal fuzz to prevent 0.25mm hysteresis.
+evdev:name:SynPS/2 Synaptics TouchPad:dmi:*:svnLENOVO:*:pvrThinkPadT15Gen1:*
+ EVDEV_ABS_00=::44:1
+ EVDEV_ABS_01=::52:1
+ EVDEV_ABS_35=::44:1
+ EVDEV_ABS_36=::52:1

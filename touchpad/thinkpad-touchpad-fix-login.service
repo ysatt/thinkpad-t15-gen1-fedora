@@ -1,0 +1,17 @@
+[Unit]
+Description=Trigger ThinkPad T15 Gen 1 touchpad recalibration after graphical login
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionUser=!@system
+ConditionGroup=wheel
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 3
+# --no-block: enqueue the privileged job (authorized by polkit) without waiting for recalibration;
+# see `journalctl -u thinkpad-touchpad-fix.service` for its result.
+ExecStart=/usr/bin/systemctl --no-ask-password --no-block start thinkpad-touchpad-fix.service
+TimeoutStartSec=30
+
+[Install]
+WantedBy=graphical-session.target
