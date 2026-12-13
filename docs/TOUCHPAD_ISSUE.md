@@ -179,7 +179,7 @@ To revert back to `SynSMBus`:
 ```bash
 sudo grubby --update-kernel=ALL --remove-args="psmouse.synaptics_intertouch=0"
 ```
-`steps/03-touchpad-fix.sh` already installs both the `ThinkPadT15Gen1` `SynPS/2` `hwdb` override and the DMI-gated `SynPS/2` `libinput` quirks, and `thinkpad-touchpad-fix.sh` respects an effective `psmouse` `synaptics_intertouch=0` (read from `/sys/module/psmouse/parameters/synaptics_intertouch`, so both the kernel cmdline and modprobe configs are honored) and refuses to unbind `serio1` in `SynPS/2` mode.
+`steps/03-touchpad-fix.sh` already installs both the `ThinkPadT15Gen1` `SynPS/2` `hwdb` override and the DMI-gated `SynPS/2` `libinput` quirks, and `thinkpad-touchpad-fix.sh` respects an effective `psmouse` `synaptics_intertouch=0` (read from `/sys/module/psmouse/parameters/synaptics_intertouch`, which reflects the kernel cmdline value and any runtime sysfs write; `/etc/modprobe.d` is ignored because `psmouse` is built-in) and refuses to unbind `serio1` in `SynPS/2` mode.
 
 ---
 
